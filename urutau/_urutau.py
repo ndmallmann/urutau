@@ -38,6 +38,7 @@ class Urutau:
         self._check_if_executing()
 
         module_cfg = dict() if config is None else config
+        module(**module_cfg)  # fail here, not inside a worker, on invalid/removed parameters
         module_container = ModuleContainer(module, module_cfg)
 
         self._module_containers.append(module_container)

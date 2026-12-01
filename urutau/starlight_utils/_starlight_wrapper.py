@@ -3,6 +3,7 @@
     (from Cid Fernandes) with datacubes.
 """
 
+import dataclasses
 import itertools as it
 import math
 import os
@@ -21,6 +22,7 @@ import numpy as np
 
 from ._starlight_grid import GridGenerator, GridParameters
 from ._starlight_reader import StarlightOutput, StarlightOutputReader
+from . import _resolution_match as resmatch
 
 
 class StarlightWrapper(ABC):
@@ -69,6 +71,17 @@ class StarlightWrapper(ABC):
         # the total light (SSPs + FC/BB), True only the stellar light.
         self._stellar_norm_light = False
 
+        # Resolution homogenization between data and base (see
+        # _prepare_resolution): settings, data convolution matrix and the
+        # summary recorded in the output.
+        self._homogenize_resolution = False
+        self._data_resolution = None
+        self._base_resolution = None
+        self._target_resolution = None
+        self._res_kernel = None
+        self._res_info = None
+        self._res_cubes = None
+
     @abstractmethod
     def _extract_cube(self, cube_data: fits.HDUList, out_dir: str) -> np.ndarray:
         """
@@ -101,7 +114,7 @@ class StarlightWrapper(ABC):
             Returns list of fits extensions.
         """
 
-    def run_starlight(self, cube_data: fits.HDUList, grid_parameters: GridParameters, pop_age_par: dict, sfr_age_par: dict, fc_par: dict, bb_par: dict, galaxy_distance: float, norm_factor: float, flux_unit: str, redshift: float, ret_mass_age_par: dict = None, keep_tmp: bool = False, timeout_mode: str = "none", timeout_minutes: float = None, timeout_minimum_minutes: float = None, timeout_window: int = 15, timeout_multiplier: float = 2.0, stellar_norm_light: bool = False) -> fits.HDUList:
+    def run_starlight(self, cube_data: fits.HDUList, grid_parameters: GridParameters, pop_age_par: dict, sfr_age_par: dict, fc_par: dict, bb_par: dict, galaxy_distance: float, norm_factor: float, flux_unit: str, redshift: float, ret_mass_age_par: dict = None, keep_tmp: bool = False, timeout_mode: str = "none", timeout_minutes: float = None, timeout_minimum_minutes: float = None, timeout_window: int = 15, timeout_multiplier: float = 2.0, stellar_norm_light: bool = False, homogenize_resolution: bool = False, data_resolution=None, base_resolution=None, target_resolution=None) -> fits.HDUList:
         """
             Run starlight for the listed spectra.
 
@@ -162,6 +175,37 @@ class StarlightWrapper(ABC):
                                       value_stellar = value_total / (1 - FC/100)
                                       (FC = total AGN light fraction, FC + BB).
                                       Only Mage_L and MZ_L are affected.
+                - homogenize_resolution = True to bring data and base to a
+                                      common spectral resolution before
+                                      STARLIGHT runs (default False). The
+                                      data LSF and the base resolution are
+                                      compared, in the rest frame, over the
+                                      fit window [Olsyn_ini, Olsyn_fin], and
+                                      the common resolution is set by
+                                      target_resolution. The base is
+                                      convolved to it (cached copy next to
+                                      the bases dir, AGN components
+                                      untouched) and the data are convolved
+                                      pixel by pixel where they are sharper.
+                - data_resolution  =  resolution of the data, with its
+                                      wavelengths taken as rest frame (no
+                                      1+z correction, so one base copy
+                                      serves a whole sample): a number (FWHM, A),
+                                      {"R": v}, {"FWHM": v}, {"sigma": v}
+                                      (v a number, or two columns -- a text
+                                      file or an array: wavelength, value),
+                                      {"poly": [c_n, ..., c_0]} or
+                                      {"max": [spec, ...]}; see
+                                      _resolution_match.fwhm_array.
+                - base_resolution  =  resolution of the base spectra (rest
+                                      frame): FWHM in A (e.g. 2.51 for MILES)
+                                      or {"FWHM"/"sigma"/"R": value}, value a
+                                      number or a two-column file (rest
+                                      wavelength, value)
+                - target_resolution = [Optional] None or "max" (default):
+                                      FWHM(lambda) = max(data, base); "auto":
+                                      constant, broadest in the fit window;
+                                      a number: constant FWHM (A, rest frame)
 
             A killed spaxel is left without a STARLIGHT output file, so it is
             picked up by the existing failed-spaxel handling (get_parameters()
@@ -179,6 +223,10 @@ class StarlightWrapper(ABC):
         self._timeout_window = max(1, int(timeout_window or 15))
         self._timeout_multiplier = float(timeout_multiplier or 2.0)
         self._stellar_norm_light = bool(stellar_norm_light)
+        self._homogenize_resolution = bool(homogenize_resolution)
+        self._data_resolution = data_resolution
+        self._base_resolution = base_resolution
+        self._target_resolution = target_resolution
 
         # Set specific cube parameters
         self._filepath = Path(cube_data.filename()) if cube_data.filename() else Path("NONE")
@@ -198,6 +246,9 @@ class StarlightWrapper(ABC):
         output_dir = grid_parameters.out_dir
         self._create_dir(obs_dir)
         self._create_dir(output_dir)
+
+        # Check data vs base resolution and, if requested, homogenize them
+        grid_parameters = self._prepare_resolution(cube_data, grid_parameters)
 
         # Setup grid generator
         self._grid_generator.clear_grids()
@@ -223,6 +274,17 @@ class StarlightWrapper(ABC):
             self._delete_tmp_files()
 
         return fits_hdus
+
+    def _prepare_resolution(self, cube_data: fits.HDUList, grid_parameters: GridParameters) -> GridParameters:
+        """
+            Resolution homogenization hook. The generic wrapper implements it;
+            here it only resets the state and refuses the option.
+        """
+        self._res_kernel = None
+        self._res_info = None
+        if self._homogenize_resolution:
+            raise NotImplementedError("resolution homogenization is not available for this wrapper")
+        return grid_parameters
 
     def _create_all_grids(self, ext_matrix: np.ndarray) -> np.ndarray:
 
@@ -426,6 +488,82 @@ class StarlightGeneric(StarlightWrapper):
             return kwargs[name]
         return None
 
+    def _prepare_resolution(self, cube_data: fits.HDUList, grid_parameters: GridParameters) -> GridParameters:
+        """
+            Compare the data LSF with the base resolution (rest frame, fit
+            window) and, if homogenization is on, convolve the base and/or
+            prepare the data convolution so both reach a common resolution.
+            Returns the grid parameters to use (with the degraded bases dir
+            when the base was degraded).
+        """
+        self._res_kernel = None
+        self._res_info = None
+        self._res_cubes = None
+        if not self._homogenize_resolution:
+            return grid_parameters
+
+        if self._data_resolution is None or not self._base_resolution:
+            raise ValueError('"homogenize resolution" needs "data resolution" and "base resolution"')
+        if self._flux_loc not in cube_data:
+            return grid_parameters
+
+        flux_header = cube_data[self._flux_loc].header
+        z_size = flux_header["NAXIS3"]
+        rest_wave = self._redshifted_wave_array(flux_header, z_size)
+        # The resolution is taken as given in the rest frame (no 1+z
+        # correction; a few per cent at low z): the common curve then depends
+        # only on the settings, and one copy of the base serves the whole
+        # sample.
+        data_fn = resmatch.fwhm_function(self._data_resolution)
+        rest_fwhm = data_fn(rest_wave)
+        base_fwhm = resmatch.base_fwhm_on(rest_wave, self._base_resolution)
+        info = resmatch.choose_target(rest_fwhm, rest_wave, base_fwhm,
+                                      grid_parameters.olsyn_ini, grid_parameters.olsyn_fin,
+                                      self._target_resolution)
+
+        if info["degrade_data"]:
+            sigma = resmatch.kernel_sigma(info["curve"], rest_fwhm)
+            self._res_kernel = resmatch.kernel_matrix(rest_wave, sigma)
+
+        new_parameters = grid_parameters
+        if info["degrade_base"]:
+            bases_dir = grid_parameters.bases_dir
+            if not os.path.isabs(bases_dir):
+                bases_dir = os.path.join(self._sl_dir, bases_dir)
+            base_list = os.path.join(self._sl_dir, grid_parameters.master_base_file)
+            if info["mode"] == "constant":
+                new_dir = resmatch.degraded_base_dir(bases_dir, base_list, self._base_resolution, info["target"])
+            else:
+                base_spec = self._base_resolution
+
+                def target_on(wave):
+                    return np.maximum(data_fn(wave), resmatch.base_fwhm_on(wave, base_spec))
+
+                key = b"max|" + resmatch.spec_key(self._data_resolution)
+                new_dir = resmatch.degraded_base_dir(bases_dir, base_list, base_spec, target_on, key)
+            new_parameters = dataclasses.replace(grid_parameters, bases_dir=new_dir)
+            info["bases_dir"] = new_dir
+
+        self._res_info = info
+
+        target_name = self._filepath.name
+        if info["mode"] == "lambda":
+            common = f"common FWHM(lambda) = max(data, base), {info['target_min']:.2f}-{info['target']:.2f} A"
+        else:
+            common = f"common FWHM {info['target']:.2f} A"
+        if abs(info["base"] - info["base_min"]) < 5e-3:
+            base_text = f"{info['base']:.2f} A"
+        else:
+            base_text = f"{info['base_min']:.2f}-{info['base']:.2f} A"
+        print(f"[RESOLUTION] {target_name}: data FWHM {info['data_min']:.2f}-{info['data_max']:.2f} A, "
+              f"base {base_text} (rest frame, fit window) -> {common}; "
+              f"base {'degraded' if info['degrade_base'] else 'unchanged'}, "
+              f"data {'degraded where sharper' if info['degrade_data'] else 'unchanged'}")
+        for warning in info["warnings"]:
+            print(f"[RESOLUTION] WARNING {target_name}: {warning}")
+
+        return new_parameters
+
     def _extract_cube(self, cube_data: fits.HDUList, out_dir: str) -> np.ndarray:
         error_limit = 9999
         flag_limit = 100
@@ -467,6 +605,12 @@ class StarlightGeneric(StarlightWrapper):
             has_2d_flag = not has_3d_flag
 
         has_both_flags = has_error and has_3d_flag
+
+        # Data at the common resolution, saved as FLXHOMOG/ERRHOMOG.
+        if self._res_kernel is not None:
+            self._res_cubes = (self._convolve_cube(flux_data),
+                               self._convolve_cube(error_data) if has_error else None,
+                               cube_data[self._flux_loc].header)
 
         # Modify grid parameters to include or exclude table columns
         self._grid_generator.parameters.has_errors = 1 if has_error else 0
@@ -526,6 +670,15 @@ class StarlightGeneric(StarlightWrapper):
             if good_percentage < tolerance:
                 continue
 
+            # Bring the data to the common resolution (see _prepare_resolution).
+            # The error is convolved like the flux, as in urutau's DegradeData.
+            if self._res_kernel is not None:
+                spec_flux = self._res_kernel @ spec_flux
+                if has_error:
+                    spec_error = np.array(spec_error, dtype=float)
+                    spec_error[bad_indices] = error_limit
+                    spec_error = self._res_kernel @ spec_error
+
             # Resample data
             wave_ini = math.ceil(wave[0])
             wave_fin = math.floor(wave[-1])
@@ -552,6 +705,38 @@ class StarlightGeneric(StarlightWrapper):
             file_matrix[j][i] = file_path
 
         return np.array(file_matrix, dtype=str)
+
+    def _convolve_cube(self, cube: np.ndarray, chunk: int = 4096) -> np.ndarray:
+        """
+            The whole cube convolved with the homogenization kernel (in
+            chunks of spaxels, to limit memory). NaNs are taken as 0 in the
+            convolution and kept as NaN in the result.
+        """
+        z_size = cube.shape[0]
+        flat = cube.reshape(z_size, -1)
+        out = np.empty(flat.shape, dtype=np.float32)
+        for start in range(0, flat.shape[1], chunk):
+            block = np.array(flat[:, start:start + chunk], dtype=float)
+            bad = ~np.isfinite(block)
+            block[bad] = 0.
+            block = self._res_kernel @ block
+            block[bad] = np.nan
+            out[:, start:start + chunk] = block
+        return out.reshape(cube.shape)
+
+    def _add_homogenized_hdus(self) -> None:
+        if self._res_cubes is None:
+            return
+        flux, error, flux_header = self._res_cubes
+        skip = ("XTENSION", "BITPIX", "NAXIS", "PCOUNT", "GCOUNT", "EXTNAME", "SIMPLE", "EXTEND")
+        cards = [card for card in flux_header.cards
+                 if not card.keyword.startswith(skip) and card.keyword not in ("", "COMMENT", "HISTORY")]
+        cards.append(fits.Card("RES_HOM", True, "Convolved to the common FWHM (see PopBins RES_*)"))
+        self._add_hdu("FLXHOMOG", "Input flux at the common resolution (homogenization)",
+                      list(cards), flux)
+        if error is not None:
+            self._add_hdu("ERRHOMOG", "Input error at the common resolution (homogenization)",
+                          list(cards), error)
 
     def _clear_tmp_data(self) -> None:
         self._matrix = None
@@ -580,6 +765,7 @@ class StarlightGeneric(StarlightWrapper):
         self._add_syn_flux_hdu()
         self._add_weight_hdu()
         self._add_failed_spaxels_hdu()
+        self._add_homogenized_hdus()
 
         return self._hdu_list.copy()
 
@@ -629,6 +815,20 @@ class StarlightGeneric(StarlightWrapper):
         self._new_cards.append(fits.Card(keyword="LNORM",
                                          value="STELLAR" if self._stellar_norm_light else "TOTAL",
                                          comment="Light norm. of Mage_L/MZ_L: TOTAL or STELLAR"))
+
+        res = getattr(self, "_res_info", None)
+        self._new_cards.append(fits.Card(keyword="RESHOMOG", value=res is not None,
+                                         comment="Data and base resolution homogenized"))
+        if res is not None:
+            self._new_cards.append(fits.Card("RES_MODE", res["mode"].upper(), "Common FWHM: CONSTANT or LAMBDA"))
+            self._new_cards.append(fits.Card("RES_FWHM", round(res["target"], 4), "Common FWHM max in fit window (A, rest)"))
+            self._new_cards.append(fits.Card("RES_FMIN", round(res["target_min"], 4), "Common FWHM min in fit window (A, rest)"))
+            self._new_cards.append(fits.Card("RES_BASE", round(res["base"], 4), "Base FWHM max in fit window (A, rest)"))
+            self._new_cards.append(fits.Card("RES_BMIN", round(res["base_min"], 4), "Base FWHM min in fit window (A, rest)"))
+            self._new_cards.append(fits.Card("RES_DMIN", round(res["data_min"], 4), "Data FWHM min in fit window (A, rest)"))
+            self._new_cards.append(fits.Card("RES_DMAX", round(res["data_max"], 4), "Data FWHM max in fit window (A, rest)"))
+            self._new_cards.append(fits.Card("RES_DBAS", res["degrade_base"], "Base convolved to the common FWHM"))
+            self._new_cards.append(fits.Card("RES_DDAT", res["degrade_data"], "Data convolved to the common FWHM"))
 
         name = "PopBins"
         summary = "Synthesis Parameters & Binned Population Vectors"

@@ -349,6 +349,37 @@ A couple of small but handy parameters were added since the examples above were 
   - `True`: the fractions are renormalized to the **stellar** light only, which gives the mean age and metallicity of the stellar population alone.
 
   The two are related by `value_stellar = value_total / (1 - FC/100)`, where FC is the total percentage of light in the AGN components (FC + BB). Only `Mage_L` and `MZ_L` change; the population vectors, the FC/BB fractions and the mass-weighted quantities are the same in both cases. The convention used is recorded in the `PopBins` header (`LNORM = TOTAL` or `STELLAR`) and in the comments of the `Mage_L`/`MZ_L` cards.
+- `StarlightOnUrutau` can bring the data and the base to a **common spectral resolution** before fitting (`"homogenize resolution": True`, default `False`). This matters whenever the instrument line-spread function (LSF) is broader than the base in part of the fit window (e.g. MUSE vs. MILES in the blue): otherwise STARLIGHT absorbs the difference into the stellar velocity dispersion. Before STARLIGHT runs, urutau:
+  1. compares the data resolution with the base resolution. Everything is taken as rest frame: the data resolution is used as given, with no 1+z correction (only a few per cent at low z, i.e. ~1 km/s in σ\*), so the common resolution depends only on the settings and **one copy of the base serves the whole sample**;
+  2. chooses the common resolution (`"target resolution"`):
+     - `None` / `"max"` (default): **wavelength dependent**, FWHM(λ) = max(data(λ), base(λ)) — where the data are broader the base is degraded to follow them, where the data are sharper they are degraded to the base, so neither side loses more resolution than needed;
+     - `"auto"`: a constant FWHM, the broadest of data and base inside the fit window of the grid file (`Olsyn_ini`–`Olsyn_fin`);
+     - a number: a constant FWHM in Å;
+  3. convolves the base spectra to it — a copy is written once next to the bases directory, as `<bases dir>_urutau_<base list>_FWHM<base>to<target>/` (constant base and target) or `..._LSF<hash>/` (wavelength-dependent target or base; the target curve is saved in `URUTAU_TARGET_FWHM.txt`), and reused by later targets and runs with the same base resolution and target; AGN components are copied unchanged;
+  4. convolves the data of each cube where they are sharper than the common resolution (the error is convolved like the flux, as in `DegradeData`), and saves the convolved cube as `FLXHOMOG` (and `ERRHOMOG` when there is an error HDU), with the WCS of the input. Kernels narrower than a pixel use 3 points with the exact variance.
+
+  A summary is printed before the fits (`[RESOLUTION] ...`) and stored in the `PopBins` header (`RESHOMOG`, `RES_MODE`, `RES_FWHM`, `RES_FMIN`, `RES_BASE`, `RES_BMIN`, `RES_DMIN`, `RES_DMAX`, `RES_DBAS`, `RES_DDAT`). The STARLIGHT velocity dispersion is then the intrinsic one, with no further instrumental correction. Parameters:
+  - `"data resolution"`: resolution of the data as they reach the module (after any `DegradeData` step), with its wavelengths taken as rest frame, with the same units as `DegradeDataFlex`: `{"R": value}`, `{"FWHM": value}` or `{"sigma": value}` (Å), or a plain number (FWHM in Å). `value` is a number, or two columns (wavelength, value) — the path of a text file or an `(N, 2)` array — interpolated onto whatever grid is used (data, base or `DegradeDataFlex`; edge values outside the table), whatever the sampling of either. `R` always means FWHM = λ/R; for R quoted at a reference wavelength, use `{"FWHM": λ_ref/R}`. A polynomial FWHM(λ) in Å is also accepted, `{"poly": [c_n, ..., c_0]}` (numpy `polyval` order).
+  - `"base resolution"`: resolution of the base (rest frame): a plain number is a constant FWHM in Å (e.g. `2.51` for MILES); for bases whose resolution varies with wavelength use `{"R": value}`, `{"FWHM": value}` or `{"sigma": value}`, where `value` is a number or two columns (wavelength, value) as above, e.g. `{"R": 10000}` for a base at constant R, or `{"FWHM": "base_fwhm.txt"}`.
+  - `"target resolution"`: `None`/`"max"` (default), `"auto"` or a number, see above.
+
+  Examples, for MUSE data and a MILES base:
+
+  ```python
+  # data at their original resolution (no DegradeData step)
+  "homogenize resolution": True,
+  "data resolution": {"FWHM": "muse_lsf.txt"},   # two columns: lambda, FWHM (A); or {"R": 3027}
+  "base resolution": 2.51,
+  # "target resolution": None                    # default: FWHM(lambda) = max(data, base)
+
+  # after DegradeDataFlex (R 3027 -> FWHM 3.0 A): what leaves it is the broadest of both
+  "data resolution": {"max": [{"R": 3027}, {"FWHM": 3.0}]},
+  ```
+
+  The copy of the base depends only on the data resolution, the base resolution and the target mode, so a sample observed with the same settings uses a single copy.
+
+  In the GUI this is part of panel 4 ("Spectral Resolution"). The data (input) resolution is given once and feeds two options, which can be used alone or together: *Degrade the data* (observed frame, `DegradeDataFlex`) and *Homogenize with the STARLIGHT base* (rest frame, with the choice of common resolution: λ-dependent, constant automatic or fixed). The input, the degradation output and the base resolution are each given as R, FWHM or sigma, with a number or a file with two columns (λ, value). When both options are on, the homogenization uses what leaves the degradation (at each λ, the broadest of its input and output).
+- `DegradeDataFlex` "input value" / "output value" also accept two columns (wavelength, value), as a text file or an `(N, 2)` array, interpolated onto the cube wavelengths. The former `"input ref wave"` / `"output ref wave"` parameters were removed (scripts using them now stop with an error explaining the change): `"R"` always means a constant resolving power, FWHM = λ/R; for R quoted at a reference wavelength, use `"FWHM"` with value λ_ref/R.
 - `Urutau.execute()` accepts `overwrite` (default `True`, matching the previous behavior). Setting it to `False` makes Urutau skip a target entirely — none of its modules are run — if its output file already exists in the save path, which is convenient when resuming a large batch that was interrupted partway through.
 
 ## Graphical Interface

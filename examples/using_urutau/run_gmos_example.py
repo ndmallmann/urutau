@@ -31,11 +31,11 @@ def quick_resampling_gmos():
     # urutau.add_module(SpatialResampler, data_spat_resample_cfg)
 
     # Degrade from GMOS (R=2260 at λ=5620 Å) to MILES library resolution (FWHM=2.5 Å)
-    # "input ref wave" pins sigma to the value at 5620 Å: sigma = 5620/(2260×2.35482) ≈ 1.06 Å
+    # R quoted at 5620 Å, taken as a constant FWHM = 5620/2260 ≈ 2.487 Å (sigma ≈ 1.06 Å)
     data_degrade_cfg = {
         "hdu target": "SCI",
         "data type": "flux",
-        "input type":     "R",    "input value":    2260, "input ref wave": 5620,
+        "input type":     "FWHM", "input value":    5620 / 2260,
         "output type":    "FWHM", "output value":   2.5,  # MILES library FWHM in Angstrom
     }
     urutau.add_module(DegradeDataFlex, data_degrade_cfg)

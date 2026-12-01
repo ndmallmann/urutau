@@ -13,10 +13,8 @@
     "enabled": true,
     "input_type": "R",
     "input_value": 3027.0,
-    "input_ref_wave": null,
     "output_type": "FWHM",
-    "output_value": 2.51,
-    "output_ref_wave": null
+    "output_value": 2.51
   },
   "spectral_bin": {
     "enabled": true,
