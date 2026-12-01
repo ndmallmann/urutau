@@ -36,7 +36,10 @@ from urutau.modules import (
     StarlightOnUrutau,
 )
 
-from .urutau_wrapper import default_config, DEREDDENING_LAWS, SN_MASK_METHODS
+from .urutau_wrapper import (
+    default_config, DEREDDENING_LAWS, SN_MASK_METHODS, base_resolution_to_gui, data_resolution_to_gui,
+    target_to_gui,
+)
 
 
 class ScriptImportError(Exception):
@@ -78,6 +81,14 @@ class _RecordingUrutau:
             "overwrite": overwrite,
         }
 
+
+
+def _number_or_file(text: str):
+    """A resolution value from the GUI helpers: a float, or a file path."""
+    try:
+        return float(text)
+    except ValueError:
+        return text
 
 def _run_script(path: str) -> "_RecordingUrutau":
     with open(path, "r", encoding="utf-8") as f:
@@ -158,13 +169,15 @@ def import_script(path: str) -> tuple:
     cfg["resolution"]["enabled"] = bool(pair)
     if pair:
         (_, dcfg), (_, scfg) = pair
+        if any(key in c for c in (dcfg, scfg) for key in ("input ref wave", "output ref wave")):
+            raise ScriptImportError("DegradeDataFlex: \"input ref wave\" / \"output ref wave\" were removed. "
+                                    "R now always means FWHM = lambda/R; for R quoted at a reference "
+                                    "wavelength use \"FWHM\" with value lambda_ref/R. Update the script.")
         res = cfg["resolution"]
         res["input_type"] = dcfg.get("input type", res["input_type"])
         res["input_value"] = dcfg.get("input value", res["input_value"])
-        res["input_ref_wave"] = dcfg.get("input ref wave")
         res["output_type"] = dcfg.get("output type", res["output_type"])
         res["output_value"] = dcfg.get("output value", res["output_value"])
-        res["output_ref_wave"] = dcfg.get("output ref wave")
         if data_hdu is None:
             data_hdu = dcfg.get("hdu target")
             stat_hdu = scfg.get("hdu target")
@@ -226,6 +239,23 @@ def import_script(path: str) -> tuple:
         sl["flux_unit"] = scfg.get("flux unit", sl["flux_unit"])
         sl["keep_tmp"] = scfg.get("keep tmp", sl["keep_tmp"])
         sl["stellar_norm_light"] = scfg.get("stellar norm light", sl.get("stellar_norm_light", False))
+        hm = cfg["homogenization"]
+        hm["enabled"] = bool(scfg.get("homogenize resolution", False))
+        if hm["enabled"]:
+            data_res = scfg.get("data resolution")
+            try:
+                if scfg.get("base resolution"):
+                    hm["base_type"], text = base_resolution_to_gui(scfg["base resolution"])
+                    hm["base_resolution"] = _number_or_file(text)
+                hm["target_mode"], hm["target_resolution"] = target_to_gui(scfg.get("target resolution"))
+                # With DegradeDataFlex in the script, the input resolution is already
+                # known from it ({"max": [input, output]}); otherwise take it from here.
+                if not cfg["resolution"]["enabled"]:
+                    res = cfg["resolution"]
+                    res["input_type"], value = data_resolution_to_gui(data_res)
+                    res["input_value"] = _number_or_file(value)
+            except ValueError as exc:
+                raise ScriptImportError(str(exc)) from exc
         sl["mask_file"] = scfg.get("mask file") or ""
         sl["timeout_mode"] = scfg.get("timeout mode", sl["timeout_mode"])
         sl["timeout_minutes"] = scfg.get("timeout minutes", sl["timeout_minutes"])

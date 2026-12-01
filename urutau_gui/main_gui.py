@@ -23,12 +23,14 @@ from PyQt5.QtGui import QFont, QIcon, QPixmap, QColor
 
 from .constants import STYLESHEET, ACCENT, CARD_BG, MUTED, BORDER_COLOR, SUCCESS_COLOR
 from .custom_widgets import (
-    FilePickerRow, LabeledRow, OptionalDoubleRow, KeyRangeTable,
+    FilePickerRow, LabeledRow, KeyRangeTable,
     TargetsTableWidget, LogConsole, CheckableGroupBox,
     labeled_double, labeled_int, labeled_combo, labeled_text,
 )
 from .urutau_wrapper import (
     default_config, run_pipeline, DEREDDENING_LAWS, SN_MASK_METHODS, STAT_TYPE_MAP,
+    base_resolution, homogenization_data_resolution, homogenization_target, input_resolution,
+    output_resolution, removed_ref_wave,
 )
 from .base_grid_utils import read_base_components, find_agn_bin_conflicts, BaseGridError
 from .script_export import generate_script
@@ -107,7 +109,21 @@ class _StreamRedirector(io.TextIOBase):
 # Main Window
 # ---------------------------------------------------------------------------
 
+def _number_or_text(text: str):
+    """A number typed in a field, or the text itself (e.g. a file path)."""
+    text = (text or "").strip()
+    try:
+        return float(text)
+    except ValueError:
+        return text
+
+
 class MainWindow(QMainWindow):
+    TARGET_MODES = {
+        "max": "λ-dependent: max(data, base) at each λ",
+        "auto": "Constant, automatic (broadest in fit window)",
+        "fixed": "Constant, fixed FWHM",
+    }
     """Urutau — Main application window."""
 
     def __init__(self):
@@ -432,53 +448,99 @@ class MainWindow(QMainWindow):
         self._add_panel(self.grp_spatial)
 
     # -----------------------------------------------------------------
-    # Panel 4: Resolution degradation
+    # Panel 4: Spectral resolution (degradation / homogenization with the base)
     # -----------------------------------------------------------------
 
     def _create_panel_resolution(self):
-        self.grp_resolution = QGroupBox("4. Spectral Resolution Degradation  (optional)")
-        self.grp_resolution.setCheckable(True)
-        self.grp_resolution.setChecked(True)
-        outer = QVBoxLayout(self.grp_resolution)
-        content = QWidget()
-        lay = QVBoxLayout(content)
-        lay.setContentsMargins(0, 0, 0, 0)
+        self.grp_resolution = QGroupBox("4. Spectral Resolution  (optional: degradation / homogenization with the base)")
+        lay = QVBoxLayout(self.grp_resolution)
         lay.setSpacing(8)
 
         units = ["R", "FWHM", "sigma"]
 
+        lay.addWidget(self._section_label("Data Resolution  (input cube, observed frame)"))
         row, self.combo_res_input_type = labeled_combo("Input Unit:", units, default_index=0)
         lay.addWidget(row)
-        row, self.spin_res_input_value = labeled_double(
-            "Input Value:", min_val=0., max_val=1e7, decimals=3, default_val=3027.0
+        self.pick_res_input_value = FilePickerRow(
+            "Input Value:", placeholder="a number (e.g. 3027), or a file with two columns (λ, value)",
+            file_filter="Text files (*.txt *.dat *.csv);;All Files (*)",
         )
-        lay.addWidget(row)
-        self.opt_res_input_ref = OptionalDoubleRow(
-            "Input Ref. λ (optional)", suffix="Å", max_val=1e6, decimals=2, default_val=5500.0
-        )
-        lay.addWidget(self.opt_res_input_ref)
+        self.pick_res_input_value.set_text("3027")
+        lay.addWidget(self.pick_res_input_value)
 
+        # --- Degradation (observed frame) ------------------------------------
+        self.chk_degrade = QCheckBox("  Degrade the data  (observed frame; saved as *_DEGR HDUs)")
+        self.chk_degrade.setChecked(True)
+        lay.addWidget(self.chk_degrade)
+        self.degrade_box = QWidget()
+        dlay = QVBoxLayout(self.degrade_box)
+        dlay.setContentsMargins(20, 0, 0, 0)
+        dlay.setSpacing(8)
         row, self.combo_res_output_type = labeled_combo("Output Unit:", units, default_index=1)
-        lay.addWidget(row)
-        row, self.spin_res_output_value = labeled_double(
-            "Output Value:", min_val=0., max_val=1e7, decimals=4, default_val=2.51
+        dlay.addWidget(row)
+        self.pick_res_output_value = FilePickerRow(
+            "Output Value:", placeholder="a number (e.g. 2.51), or a file with two columns (λ, value)",
+            file_filter="Text files (*.txt *.dat *.csv);;All Files (*)",
         )
-        lay.addWidget(row)
-        self.opt_res_output_ref = OptionalDoubleRow(
-            "Output Ref. λ (optional)", suffix="Å", max_val=1e6, decimals=2, default_val=5500.0
-        )
-        lay.addWidget(self.opt_res_output_ref)
-
+        self.pick_res_output_value.set_text("2.51")
+        dlay.addWidget(self.pick_res_output_value)
         info = QLabel(
             "Applied to both the data and stat HDUs (DegradeDataFlex). Convolution can only "
-            "broaden resolution: the output must be coarser than the input."
+            "broaden: where the input is already broader than the output, the data are left as they are."
         )
         info.setProperty("muted", "true")
         info.setWordWrap(True)
-        lay.addWidget(info)
+        dlay.addWidget(info)
+        lay.addWidget(self.degrade_box)
+        CheckableGroupBox.wire(self.chk_degrade, self.degrade_box)
 
-        outer.addWidget(content)
-        CheckableGroupBox.wire(self.grp_resolution, content)
+        # --- Homogenization with the STARLIGHT base (rest frame) -------------
+        self.chk_homogenize = QCheckBox("  Homogenize with the STARLIGHT base  (rest frame, before fitting)")
+        self.chk_homogenize.setChecked(False)
+        self.chk_homogenize.setToolTip(
+            "Before STARLIGHT runs, the data resolution and the base resolution are compared in the\n"
+            "rest frame and brought to a common resolution: the base is convolved (cached copy next to\n"
+            "the bases dir) and the data are convolved where they are sharper."
+        )
+        lay.addWidget(self.chk_homogenize)
+        self.homog_box = QWidget()
+        hlay = QVBoxLayout(self.homog_box)
+        hlay.setContentsMargins(20, 0, 0, 0)
+        hlay.setSpacing(8)
+        row, self.combo_base_type = labeled_combo("Base Unit:", units, default_index=1)
+        hlay.addWidget(row)
+        self.pick_base_resolution = FilePickerRow(
+            "Base Value:", placeholder="a number (MILES: FWHM = 2.51 Å), or a file with two columns (λ, value)",
+            file_filter="Text files (*.txt *.dat *.csv);;All Files (*)",
+        )
+        self.pick_base_resolution.set_text("2.51")
+        hlay.addWidget(self.pick_base_resolution)
+        row, self.combo_target_mode = labeled_combo(
+            "Common Resolution:", list(self.TARGET_MODES.values()), default_index=0
+        )
+        self.combo_target_mode.currentTextChanged.connect(self._on_target_mode_changed)
+        hlay.addWidget(row)
+        row, self.spin_target_resolution = labeled_double(
+            "Fixed Common FWHM:", min_val=0.0, max_val=1000.0, decimals=3, default_val=3.0,
+            suffix="Å (rest frame)"
+        )
+        hlay.addWidget(row)
+        info = QLabel(
+            "Uses the data resolution above (if the data are also degraded, what leaves the "
+            "degradation: at each λ, the broadest of input and output). 'λ-dependent' keeps, at each "
+            "λ, the broadest of data and base: the base follows the data where they are broader and "
+            "the data are degraded to the base where they are sharper (cube saved as FLXHOMOG/ERRHOMOG). "
+            "The resolution is taken as rest frame (no 1+z correction), so one base copy serves the "
+            "whole sample. Constant modes use a single FWHM (automatic = broadest in the fit window; "
+            "fixed = that FWHM). Requires panel 8 (Starlight)."
+        )
+        info.setProperty("muted", "true")
+        info.setWordWrap(True)
+        hlay.addWidget(info)
+        lay.addWidget(self.homog_box)
+        CheckableGroupBox.wire(self.chk_homogenize, self.homog_box)
+        self._on_target_mode_changed()
+
         self._add_panel(self.grp_resolution)
 
     # -----------------------------------------------------------------
@@ -817,6 +879,12 @@ class MainWindow(QMainWindow):
         self.spin_timeout_multiplier.setEnabled(mode == "adaptive")
         self.spin_timeout_minimum.setEnabled(mode == "adaptive")
 
+    def _target_mode_key(self) -> str:
+        return {v: k for k, v in self.TARGET_MODES.items()}[self.combo_target_mode.currentText()]
+
+    def _on_target_mode_changed(self, *_):
+        self.spin_target_resolution.setEnabled(self._target_mode_key() == "fixed")
+
     def _timeout_mode_key(self) -> str:
         return {
             "None (never kill)": "none",
@@ -910,13 +978,20 @@ class MainWindow(QMainWindow):
                 "size": self.spin_spatial_size.value(),
             },
             "resolution": {
-                "enabled": self.grp_resolution.isChecked(),
+                "enabled": self.chk_degrade.isChecked(),
                 "input_type": self.combo_res_input_type.currentText(),
-                "input_value": self.spin_res_input_value.value(),
-                "input_ref_wave": self.opt_res_input_ref.value(),
+                "input_value": _number_or_text(self.pick_res_input_value.text()),
                 "output_type": self.combo_res_output_type.currentText(),
-                "output_value": self.spin_res_output_value.value(),
-                "output_ref_wave": self.opt_res_output_ref.value(),
+                "output_value": _number_or_text(self.pick_res_output_value.text()),
+            },
+            "homogenization": {
+                "enabled": self.chk_homogenize.isChecked(),
+                "base_type": self.combo_base_type.currentText(),
+                "base_resolution": _number_or_text(self.pick_base_resolution.text()),
+                "target_mode": self._target_mode_key(),
+                "target_resolution": (
+                    self.spin_target_resolution.value() if self._target_mode_key() == "fixed" else None
+                ),
             },
             "spectral_bin": {
                 "enabled": self.grp_spectral_bin.isChecked(),
@@ -1022,6 +1097,23 @@ class MainWindow(QMainWindow):
         ]):
             errors.append("Enable at least one processing stage.")
 
+        if cfg["resolution"]["enabled"] and not cfg["homogenization"]["enabled"]:
+            try:
+                input_resolution(cfg, check_paths=check_paths)
+                output_resolution(cfg, check_paths=check_paths)
+            except ValueError as exc:
+                errors.append(str(exc))
+
+        if cfg["homogenization"]["enabled"]:
+            if not cfg["starlight"]["enabled"]:
+                errors.append("Resolution homogenization (panel 4) needs Starlight (panel 8) enabled.")
+            try:
+                homogenization_data_resolution(cfg, check_paths=check_paths)
+                base_resolution(cfg["homogenization"], check_paths=check_paths)
+                homogenization_target(cfg["homogenization"])
+            except ValueError as exc:
+                errors.append(str(exc))
+
         if cfg["sn_mask"]["enabled"] and not cfg["sn_mask"]["thresholds"]:
             errors.append("S/N Mask: provide at least one threshold.")
 
@@ -1125,17 +1217,23 @@ class MainWindow(QMainWindow):
         self.spin_spatial_size.setValue(sp.get("size", 4))
 
         res = cfg.get("resolution", {})
-        self.grp_resolution.setChecked(res.get("enabled", True))
+        self.chk_degrade.setChecked(res.get("enabled", True))
         self.combo_res_input_type.setCurrentText(res.get("input_type", "R"))
-        self.spin_res_input_value.setValue(res.get("input_value", 3027.0))
-        self.opt_res_input_ref.set_state(
-            res.get("input_ref_wave") is not None, res.get("input_ref_wave")
-        )
+        value = res.get("input_value", 3027.0)
+        self.pick_res_input_value.set_text(f"{value:g}" if isinstance(value, (int, float)) else str(value or ""))
         self.combo_res_output_type.setCurrentText(res.get("output_type", "FWHM"))
-        self.spin_res_output_value.setValue(res.get("output_value", 2.51))
-        self.opt_res_output_ref.set_state(
-            res.get("output_ref_wave") is not None, res.get("output_ref_wave")
-        )
+        value = res.get("output_value", 2.51)
+        self.pick_res_output_value.set_text(f"{value:g}" if isinstance(value, (int, float)) else str(value or ""))
+
+        hm = cfg.get("homogenization", {})
+        self.chk_homogenize.setChecked(hm.get("enabled", False))
+        self.combo_base_type.setCurrentText(hm.get("base_type", "FWHM"))
+        value = hm.get("base_resolution", 2.51)
+        self.pick_base_resolution.set_text(f"{value:g}" if isinstance(value, (int, float)) else str(value or ""))
+        self.combo_target_mode.setCurrentText(self.TARGET_MODES[hm.get("target_mode", "max")])
+        if hm.get("target_resolution"):
+            self.spin_target_resolution.setValue(hm["target_resolution"])
+        self._on_target_mode_changed()
 
         sb = cfg.get("spectral_bin", {})
         self.grp_spectral_bin.setChecked(sb.get("enabled", True))
@@ -1225,6 +1323,11 @@ class MainWindow(QMainWindow):
         if path:
             with open(path) as f:
                 cfg = json.load(f)
+            message = removed_ref_wave(cfg)
+            if message:
+                QMessageBox.critical(self, "Could Not Load Configuration",
+                                     message + " Update the file (panel 4) and load it again.")
+                return
             self._apply_config(cfg)
             self.statusBar().showMessage(f"Configuration loaded from {path}")
 

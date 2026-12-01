@@ -75,6 +75,49 @@ class StarlightOnUrutau(AbstractModule):
               renormalized to the stellar light only, so that
               value_stellar = value_total / (1 - FC/100). The convention used
               is recorded in the PopBins header (LNORM = TOTAL or STELLAR).
+            - "homogenize resolution" = [Optional] True to bring the data and
+              the base to a common spectral resolution before STARLIGHT runs
+              (default = False). The data resolution and the base resolution
+              are compared and the common resolution is chosen as set by
+              "target resolution" (by default, the broadest of the two at each
+              wavelength). Everything is taken as rest frame: the data
+              resolution is used as given, with no 1+z correction (a few per
+              cent at low z), so the common resolution depends only on these
+              settings and one copy of the base serves the whole sample. The
+              base spectra are convolved to it (a cached copy is written next
+              to the bases dir, named
+              <bases dir>_urutau_<base list>_FWHM<base>to<target> or
+              _LSF<hash>, and reused by every target and run with the same
+              settings; AGN components are copied unchanged) and the data of
+              each cube are convolved where they are sharper; the convolved
+              cube is saved as FLXHOMOG (and ERRHOMOG with an error HDU). A
+              summary is printed before the fits and stored in the PopBins
+              header (RESHOMOG, RES_MODE, RES_FWHM, ...).
+            - "data resolution" = [Optional] LSF of the data as they reach
+              this module (after any DegradeData step), with its wavelengths
+              taken as rest frame (see above):
+              a number (constant FWHM in A), {"R": value}, {"FWHM": value}
+              or {"sigma": value} (A), as in DegradeDataFlex, where value is
+              a number or two columns (wavelength, value) given as the path
+              of a text file or as an (N, 2) array, interpolated onto
+              whatever grid is used (data or base). R means FWHM = lambda / R.
+              {"poly": [c_n, ..., c_0]} gives
+              FWHM(lambda) in A (numpy.polyval order)
+              (default = None; required with "homogenize resolution")
+            - "base resolution" = [Optional] resolution of the base spectra
+              (rest frame): a number (constant FWHM in A, e.g. 2.51 for MILES),
+              or {"FWHM": value}, {"sigma": value} or {"R": value} (A), where
+              value is a number or two columns (wavelength, value), as in
+              "data resolution", for bases whose resolution varies with
+              wavelength (e.g. constant R). {"poly": [...]} works as in
+              "data resolution" (default = None; required with
+              "homogenize resolution")
+            - "target resolution" = [Optional] common resolution (rest frame):
+              None or "max" = wavelength dependent, max(data(lambda), base):
+              the base follows the data where they are broader and the data
+              are degraded to the base where they are sharper; "auto" =
+              constant, the broadest data or base FWHM in the fit window;
+              a number = constant FWHM in A (default = None, i.e. "max")
 
         Obs: a killed spaxel is simply left without a STARLIGHT output file,
             so it is picked up by the existing failed-spaxel handling exactly
@@ -85,6 +128,7 @@ class StarlightOnUrutau(AbstractModule):
 
         Resulting Extension Names = "BaseAgeMetal", "POPBINS", "PopVecsL",
             "PopVecsM", "PopVecsMini", "FLXOBS", "FLXSYN", "WEIGHT"
+            (+ "FLXHOMOG", "ERRHOMOG" with "homogenize resolution")
 
         Obs:
             population ages is a dictionary containing tuples with min and max
@@ -141,6 +185,11 @@ class StarlightOnUrutau(AbstractModule):
         self.default_parameters["timeout multiplier"] = 2.0
         self.default_parameters["stellar norm light"] = False
 
+        self.default_parameters["homogenize resolution"] = False
+        self.default_parameters["data resolution"] = None
+        self.default_parameters["base resolution"] = None
+        self.default_parameters["target resolution"] = None
+
     def execute(self, input_hdu: fits.HDUList) -> fits.HDUList:
 
         num_threads = self["number of threads"]
@@ -195,6 +244,10 @@ class StarlightOnUrutau(AbstractModule):
                                           timeout_minimum_minutes=self["timeout minimum minutes"],
                                           timeout_window=self["timeout window"],
                                           timeout_multiplier=self["timeout multiplier"],
-                                          stellar_norm_light=self["stellar norm light"])
+                                          stellar_norm_light=self["stellar norm light"],
+                                          homogenize_resolution=self["homogenize resolution"],
+                                          data_resolution=self["data resolution"],
+                                          base_resolution=self["base resolution"],
+                                          target_resolution=self["target resolution"])
 
         return synt_hdus

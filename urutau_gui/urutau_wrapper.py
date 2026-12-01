@@ -23,6 +23,7 @@ from urutau.modules import (
     StarlightOnUrutau,
 )
 from urutau.modules._dereddening import CalzettiLaw, Fitzpatrick
+from urutau.starlight_utils._resolution_match import read_table
 
 DEREDDENING_LAWS = {
     "CCM": CcmLaw,
@@ -61,8 +62,15 @@ def default_config() -> dict:
         "spatial": {"enabled": False, "size": 4},
         "resolution": {
             "enabled": True,
-            "input_type": "R", "input_value": 3027.0, "input_ref_wave": None,
-            "output_type": "FWHM", "output_value": 2.51, "output_ref_wave": None,
+            "input_type": "R", "input_value": 3027.0,
+            "output_type": "FWHM", "output_value": 2.51,
+        },
+        "homogenization": {
+            "enabled": False,
+            "base_type": "FWHM",       # "FWHM", "sigma" or "R"
+            "base_resolution": 2.51,   # number, or a two-column file (rest wavelength, value)
+            "target_mode": "max",  # "max" (lambda dependent), "auto" (constant) or "fixed"
+            "target_resolution": None,
         },
         "spectral_bin": {"enabled": True, "size": 1.0},
         "dereddening": {"enabled": True, "law": "CCM", "ebv": 0.0, "rv": 3.1},
@@ -111,6 +119,149 @@ def default_config() -> dict:
     }
 
 
+REF_WAVE_REMOVED = ("the reference wavelength (Ref. λ) of the spectral resolution was removed: "
+                    "R now always means FWHM = λ/R; for R quoted at a reference wavelength use "
+                    "FWHM = λ_ref/R instead")
+
+
+def removed_ref_wave(cfg: dict):
+    """Message if a configuration still uses the removed Ref. λ fields, else None."""
+    res = cfg.get("resolution", {})
+    if res.get("input_ref_wave") is not None or res.get("output_ref_wave") is not None:
+        return ("This configuration uses the spectral resolution Ref. λ fields, which were removed: "
+                "R now always means FWHM = λ/R; for R quoted at a reference wavelength use FWHM = λ_ref/R.")
+    return None
+
+
+def resolution_spec(kind: str, value, what: str = "data (input)"):
+    """
+    (unit, value) as used by panel 4 -> a resolution spec ({unit: value}),
+    as used by DegradeDataFlex and by the
+    "data resolution" / "base resolution" of StarlightOnUrutau. value is a
+    number or the path of a text file with two columns (wavelength, value).
+    """
+    if kind not in ("R", "FWHM", "sigma"):
+        raise ValueError(f"Spectral resolution: unknown {what} unit {kind!r} (use R, FWHM or sigma)")
+    if value is None:
+        raise ValueError(f"Spectral resolution: the {what} resolution value is empty")
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            raise ValueError(f"Spectral resolution: the {what} resolution value is empty")
+        try:
+            value = float(text)
+        except ValueError:
+            value = text  # a file
+    return {kind: value}
+
+
+def _check_file(spec: dict, kind: str, what: str, check_paths: bool) -> dict:
+    value = spec[kind]
+    if check_paths and isinstance(value, str):
+        if not os.path.isfile(value):
+            raise ValueError(f"Spectral resolution: {what} resolution file not found: {value}")
+        try:
+            read_table(value)
+        except ValueError as exc:
+            raise ValueError(f"Spectral resolution ({what}): {exc}") from exc
+    return spec
+
+
+def input_resolution(cfg: dict, check_paths: bool = False):
+    """Data resolution of the input cube (panel 4), as a StarlightOnUrutau "data resolution" value."""
+    res = cfg["resolution"]
+    spec = resolution_spec(res["input_type"], res["input_value"])
+    return _check_file(spec, res["input_type"], "data (input)", check_paths)
+
+
+def output_resolution(cfg: dict, check_paths: bool = False):
+    """Resolution the data are degraded to (panel 4), as a resolution spec."""
+    res = cfg["resolution"]
+    spec = resolution_spec(res["output_type"], res["output_value"], what="output")
+    return _check_file(spec, res["output_type"], "output", check_paths)
+
+
+def base_resolution(hm: dict, check_paths: bool = False):
+    """
+    Base resolution (panel 4) -> the "base resolution" value of
+    StarlightOnUrutau: a plain number for a constant FWHM, otherwise
+    {unit: value} (value a number or a two-column file: rest wavelength, value).
+    """
+    kind = hm.get("base_type", "FWHM")
+    spec = resolution_spec(kind, hm.get("base_resolution"), what="base")
+    _check_file(spec, kind, "base", check_paths)
+    value = spec[kind]
+    if isinstance(value, float) and value <= 0.:
+        raise ValueError("Spectral resolution: the base resolution must be greater than 0")
+    if kind == "FWHM" and isinstance(value, float):
+        return value
+    return spec
+
+
+def homogenization_data_resolution(cfg: dict, check_paths: bool = False):
+    """
+    Data resolution for the homogenization: the input resolution of panel 4,
+    or, when the data are also degraded, what leaves the degradation (the
+    broadest of its input and output at each wavelength: a convolution cannot
+    sharpen).
+    """
+    spec_in = input_resolution(cfg, check_paths)
+    res = cfg["resolution"]
+    if not res["enabled"]:
+        return spec_in
+    return {"max": [spec_in, output_resolution(cfg, check_paths)]}
+
+
+def homogenization_target(hm: dict):
+    """Panel 5 target settings -> the "target resolution" value of StarlightOnUrutau."""
+    mode = hm.get("target_mode", "max")
+    if mode == "fixed":
+        if not hm.get("target_resolution"):
+            raise ValueError("Resolution homogenization: the fixed common FWHM must be greater than 0")
+        return float(hm["target_resolution"])
+    if mode not in ("max", "auto"):
+        raise ValueError(f"Resolution homogenization: unknown target mode {mode!r}")
+    return mode
+
+
+def target_to_gui(value) -> tuple:
+    """Inverse of homogenization_target: (mode, fixed FWHM or None)."""
+    if value is None:
+        return "max", None
+    if isinstance(value, str):
+        mode = value.strip().lower()
+        if mode in ("max", "auto"):
+            return mode, None
+        raise ValueError(f"target resolution {value!r} cannot be shown in the GUI")
+    return "fixed", float(value)
+
+
+def data_resolution_to_gui(value, what: str = "data") -> tuple:
+    """Inverse of resolution_spec (for scripts loaded into the GUI): (unit, text)."""
+    if value is None:
+        return "R", ""
+    if isinstance(value, (int, float)):
+        return "FWHM", f"{value:g}"
+    if isinstance(value, dict):
+        spec = {str(k).lower(): v for k, v in value.items()}
+        if "ref wave" in spec:
+            raise ValueError(f"{what} resolution {value!r}: " + REF_WAVE_REMOVED)
+        names = {"r": "R", "fwhm": "FWHM", "sigma": "sigma"}
+        if len(spec) == 1:
+            kind, val = next(iter(spec.items()))
+            if kind in names:
+                if isinstance(val, (int, float)):
+                    return names[kind], f"{val:g}"
+                if isinstance(val, str):
+                    return names[kind], val
+    raise ValueError(f"{what} resolution {value!r} cannot be shown in the GUI (use a number or a file)")
+
+
+def base_resolution_to_gui(value) -> tuple:
+    """Inverse of base_resolution (for scripts loaded into the GUI): (unit, text)."""
+    return data_resolution_to_gui(value, what="base")
+
+
 def build_module_chain(cfg: dict) -> list:
     """
     Returns the enabled processing stages as [(ModuleClass, config_dict), ...],
@@ -144,13 +295,9 @@ def build_module_chain(cfg: dict) -> list:
         def _res_cfg(target):
             c = {
                 "hdu target": target,
-                "input type": res["input_type"], "input value": res["input_value"],
-                "output type": res["output_type"], "output value": res["output_value"],
+                "input type": res["input_type"], "input value": input_resolution(cfg)[res["input_type"]],
+                "output type": res["output_type"], "output value": output_resolution(cfg)[res["output_type"]],
             }
-            if res.get("input_ref_wave") is not None:
-                c["input ref wave"] = res["input_ref_wave"]
-            if res.get("output_ref_wave") is not None:
-                c["output ref wave"] = res["output_ref_wave"]
             return c
 
         data_cfg = _res_cfg(data_hdu)
@@ -220,6 +367,12 @@ def build_module_chain(cfg: dict) -> list:
             "timeout window": sl.get("timeout_window", 15),
             "timeout multiplier": sl.get("timeout_multiplier", 2.0),
         }
+        hm = cfg.get("homogenization", {})
+        if hm.get("enabled"):
+            starlight_cfg["homogenize resolution"] = True
+            starlight_cfg["data resolution"] = homogenization_data_resolution(cfg)
+            starlight_cfg["base resolution"] = base_resolution(hm)
+            starlight_cfg["target resolution"] = homogenization_target(hm)
         if sl["sfr_ages"]:
             starlight_cfg["sfr ages"] = sl["sfr_ages"]
         if sl["ret_mass_ages"]:

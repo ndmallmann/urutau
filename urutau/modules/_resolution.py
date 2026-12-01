@@ -2,10 +2,13 @@
     Spectra resolution modifier for Urutau.
 """
 
+import os
+
 import numpy as np
 from astropy.io import fits
 
 from ._module_base import AbstractModule
+from ..starlight_utils._resolution_match import values_on
 
 
 class DegradeData(AbstractModule):
@@ -172,21 +175,22 @@ class DegradeDataFlex(DegradeData):
             - "data type"    = data type of the hdu (default = "flux")
             - "input type"   = resolution unit of the input data:
                                "R", "sigma", or "FWHM" (default = "R")
-            - "input value"  = input resolution value; scalar or array of size
-                               NAXIS3 (default = 2200)
+            - "input value"  = input resolution value: a scalar, or two
+                               columns (wavelength, value) given as the path
+                               of a text file or as an (N, 2) array,
+                               interpolated onto the cube wavelengths
+                               (edge values outside them). A 1-D array of
+                               size NAXIS3 (one value per pixel) is also
+                               still accepted (default = 2200)
             - "output type"  = resolution unit of the output data:
                                "R", "sigma", or "FWHM" (default = "R")
-            - "output value" = output resolution value; scalar or array of size
-                               NAXIS3 (default = 1000)
+            - "output value" = output resolution value; same forms as
+                               "input value" (default = 1000)
 
         Examples:
             R=2200 (constant R, sigma varies with λ) → R=1000 :
                 {"input type": "R", "input value": 2200,
                  "output type": "R", "output value": 1000}
-
-            R=2200 at λ_ref=5500 Å (constant sigma/FWHM) → R=1000 at λ_ref=5500 Å :
-                {"input type": "R",  "input value": 2200, "input ref wave": 5500,
-                 "output type": "R", "output value": 1000, "output ref wave": 5500}
 
             R=2200 → FWHM=2.5 Å (MILES) :
                 {"input type": "R",     "input value": 2200,
@@ -195,6 +199,11 @@ class DegradeDataFlex(DegradeData):
             FWHM=2 Å → sigma=3 Å :
                 {"input type": "FWHM",  "input value": 2.0,
                  "output type": "sigma", "output value": 3.0}
+
+        Obs: the former "input ref wave" / "output ref wave" parameters were
+        removed. "R" always means a constant resolving power (FWHM = λ / R);
+        for R quoted at a reference wavelength λ_ref use "FWHM" with value
+        λ_ref / R instead.
 
         Resulting Extension Name = "X_DEGR", where X is the
             original extension name
@@ -212,31 +221,32 @@ class DegradeDataFlex(DegradeData):
         super()._set_init_default_parameters()
         self.default_parameters["input type"] = "R"
         self.default_parameters["input value"] = 2200
-        self.default_parameters["input ref wave"] = None   # optional reference wavelength for "R" type
         self.default_parameters["output type"] = "R"
         self.default_parameters["output value"] = 1000
-        self.default_parameters["output ref wave"] = None  # optional reference wavelength for "R" type
 
-    def _resolution_to_sigma(self, wave: np.ndarray, value, kind: str,
-                             ref_wave=None) -> np.ndarray:
+    REMOVED_PARAMETERS = ("input ref wave", "output ref wave")
+
+    def setup(self, **kwargs) -> None:
+        removed = [key for key in self.REMOVED_PARAMETERS if key in kwargs]
+        if removed:
+            raise ValueError(
+                f"DegradeDataFlex: {', '.join(repr(k) for k in removed)} was removed. "
+                "\"R\" now always means a constant resolving power (FWHM = lambda / R); for R quoted "
+                "at a reference wavelength use type \"FWHM\" with value lambda_ref / R "
+                "(e.g. R = 2260 at 5620 A -> FWHM = 2.487 A).")
+        super().setup(**kwargs)
+
+    def _resolution_to_sigma(self, wave: np.ndarray, value, kind: str) -> np.ndarray:
         """
         Convert a resolution specification to a per-wavelength sigma array (Å).
-
-        For "R" type:
-            - Without ref_wave : sigma(λ) = λ / (R × FWHM_CONST)  [varies with λ]
-            - With    ref_wave : sigma     = λ_ref / (R × FWHM_CONST)  [constant,
-                                 equivalent to fixing the FWHM at the reference λ]
+        For "R": sigma(λ) = λ / (R × FWHM_CONST)  [varies with λ].
         """
         kind = kind.lower()
+        if isinstance(value, (str, os.PathLike)) or np.ndim(value) == 2:
+            value = values_on(wave, value)  # two columns (wavelength, value), see values_on
         if kind == "r":
-            if ref_wave is not None:
-                # R given at a reference wavelength → constant sigma across all λ
-                # (same as specifying FWHM = λ_ref / R)
-                sigma_ref = float(ref_wave) / (float(value) * self.FWHM_CONST)
-                return np.full_like(wave, sigma_ref)
-            else:
-                # Constant R → sigma grows proportionally with λ
-                return wave / (np.asarray(value, dtype=float) * self.FWHM_CONST)
+            # Constant R → sigma grows proportionally with λ
+            return wave / (np.asarray(value, dtype=float) * self.FWHM_CONST)
         elif kind == "fwhm":
             fwhm = np.full_like(wave, float(value)) if np.isscalar(value) else np.asarray(value, dtype=float)
             return fwhm / self.FWHM_CONST
@@ -252,9 +262,9 @@ class DegradeDataFlex(DegradeData):
 
     def _compute_conv_sigma(self, wave: np.ndarray) -> np.ndarray:
         sigma_in = self._resolution_to_sigma(
-            wave, self["input value"], self["input type"], self["input ref wave"])
+            wave, self["input value"], self["input type"])
         sigma_out = self._resolution_to_sigma(
-            wave, self["output value"], self["output type"], self["output ref wave"])
+            wave, self["output value"], self["output type"])
 
         diff_sigma = sigma_out ** 2. - sigma_in ** 2.
         diff_sigma[diff_sigma < 0] = 0.
