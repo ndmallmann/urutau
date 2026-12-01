@@ -8,8 +8,8 @@ authors:
     given-names: Rogério
     orcid: https://orcid.org/0000-0002-1321-1320
 title: "Urutau: a modular and parallel pipeline for integral field datacubes"
-version: v2.0.0
-date-released: 2026-11-16
+version: v2.0.1
+date-released: 2026-12-01
 license: MIT
 doi: 10.5281/zenodo.8263935
 repository-code: https://github.com/ndmallmann/urutau
